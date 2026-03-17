@@ -1,0 +1,13 @@
+/target
+.idea/
+.DS_Store
+.env
+data/
+cache/
+contracts/out/
+broadcast/
+
+# Local source notes
+docs/technical-task.md
+docs/monad-validator-staking-contract.md
+docs/monad-validator-node-services.md

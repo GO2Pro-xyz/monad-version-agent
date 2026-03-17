@@ -1,0 +1,20 @@
+{
+  "schema_version": 6,
+  "runtime_dir": "/home/monad/.monad-version-agent",
+  "rpc_endpoint": "127.0.0.1:8080",
+  "monad_rpc_binary": "monad-rpc",
+  "monad_node_toml_path": "/home/monad/monad-bft/config/node.toml",
+  "validator_keystore_path": "/home/monad/monad-bft/config/id-secp",
+  "validator_keystore_binary": "monad-keystore",
+  "chain_gateway_mode": "mock",
+  "registry_method_is_attested": "hasAttestFirst",
+  "registry_method_latest_version": "getLatestVersion",
+  "registry_method_next_nonce": "getNextNonce",
+  "registry_method_attest_first": "attestFirst",
+  "registry_method_attest_update": "attestUpdate",
+  "confirmation_timeout_secs": 120,
+  "attestation_deadline_window_secs": 300,
+  "chain_id": null,
+  "validator_id": null,
+  "validator_secp_pubkey": null
+}
