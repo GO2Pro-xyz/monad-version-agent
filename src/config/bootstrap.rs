@@ -5,14 +5,10 @@ use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-pub const BOOTSTRAP_SCHEMA_VERSION: u32 = 6;
+pub const BOOTSTRAP_SCHEMA_VERSION: u32 = 8;
 
 fn default_rpc_endpoint() -> String {
     "127.0.0.1:8080".to_string()
-}
-
-fn default_monad_rpc_binary() -> String {
-    "monad-rpc".to_string()
 }
 
 fn default_monad_node_toml_path() -> String {
@@ -29,6 +25,10 @@ fn default_validator_keystore_binary() -> String {
 
 fn default_chain_gateway_mode() -> String {
     "mock".to_string()
+}
+
+fn default_policy_source() -> String {
+    "installer".to_string()
 }
 
 fn default_runtime_dir() -> String {
@@ -63,6 +63,10 @@ fn default_attestation_deadline_window_secs() -> u64 {
     300
 }
 
+fn default_release_ttl_cap_hours() -> u64 {
+    240
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BootstrapState {
     pub schema_version: u32,
@@ -71,8 +75,6 @@ pub struct BootstrapState {
     pub runtime_dir: String,
 
     pub rpc_endpoint: String,
-    #[serde(default = "default_monad_rpc_binary")]
-    pub monad_rpc_binary: String,
     #[serde(default = "default_monad_node_toml_path")]
     pub monad_node_toml_path: String,
 
@@ -83,8 +85,14 @@ pub struct BootstrapState {
 
     #[serde(default = "default_chain_gateway_mode")]
     pub chain_gateway_mode: String,
+    #[serde(default = "default_policy_source")]
+    pub policy_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_abi_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_policy_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_queue_path: Option<String>,
 
     #[serde(default = "default_method_is_attested")]
     pub registry_method_is_attested: String,
@@ -101,9 +109,9 @@ pub struct BootstrapState {
     pub confirmation_timeout_secs: u64,
     #[serde(default = "default_attestation_deadline_window_secs")]
     pub attestation_deadline_window_secs: u64,
+    #[serde(default = "default_release_ttl_cap_hours")]
+    pub release_ttl_cap_hours: u64,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mock_chain_state_path: Option<String>,
 
@@ -121,12 +129,14 @@ impl Default for BootstrapState {
             schema_version: BOOTSTRAP_SCHEMA_VERSION,
             runtime_dir: default_runtime_dir(),
             rpc_endpoint: default_rpc_endpoint(),
-            monad_rpc_binary: default_monad_rpc_binary(),
             monad_node_toml_path: default_monad_node_toml_path(),
             validator_keystore_path: default_validator_keystore_path(),
             validator_keystore_binary: default_validator_keystore_binary(),
             chain_gateway_mode: default_chain_gateway_mode(),
+            policy_source: default_policy_source(),
             registry_abi_path: None,
+            update_policy_path: None,
+            release_queue_path: None,
             registry_method_is_attested: default_method_is_attested(),
             registry_method_latest_version: default_method_latest_version(),
             registry_method_next_nonce: default_method_next_nonce(),
@@ -134,7 +144,7 @@ impl Default for BootstrapState {
             registry_method_attest_update: default_method_attest_update(),
             confirmation_timeout_secs: default_confirmation_timeout_secs(),
             attestation_deadline_window_secs: default_attestation_deadline_window_secs(),
-            state_path: None,
+            release_ttl_cap_hours: default_release_ttl_cap_hours(),
             mock_chain_state_path: None,
             chain_id: None,
             validator_id: None,
@@ -161,19 +171,27 @@ impl BootstrapState {
         )
     }
 
-    pub fn resolved_state_path(&self) -> String {
-        resolve_runtime_child_path(
-            &self.effective_runtime_dir(),
-            self.state_path.as_deref(),
-            "agent-state.json",
-        )
-    }
-
     pub fn resolved_mock_chain_state_path(&self) -> String {
         resolve_runtime_child_path(
             &self.effective_runtime_dir(),
             self.mock_chain_state_path.as_deref(),
             "mock-chain-state.json",
+        )
+    }
+
+    pub fn resolved_update_policy_path(&self) -> String {
+        resolve_runtime_child_path(
+            &self.effective_runtime_dir(),
+            self.update_policy_path.as_deref(),
+            "update-policy.json",
+        )
+    }
+
+    pub fn resolved_release_queue_path(&self) -> String {
+        resolve_runtime_child_path(
+            &self.effective_runtime_dir(),
+            self.release_queue_path.as_deref(),
+            "release-queue.json",
         )
     }
 
@@ -293,12 +311,16 @@ mod tests {
             "/tmp/validator-version-agent/version-registry.abi.json"
         );
         assert_eq!(
-            state.resolved_state_path(),
-            "/tmp/validator-version-agent/agent-state.json"
-        );
-        assert_eq!(
             state.resolved_mock_chain_state_path(),
             "/tmp/validator-version-agent/mock-chain-state.json"
+        );
+        assert_eq!(
+            state.resolved_update_policy_path(),
+            "/tmp/validator-version-agent/update-policy.json"
+        );
+        assert_eq!(
+            state.resolved_release_queue_path(),
+            "/tmp/validator-version-agent/release-queue.json"
         );
         assert_eq!(
             state.resolved_log_dir(),

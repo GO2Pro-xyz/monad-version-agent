@@ -1,12 +1,12 @@
 {
-  "schema_version": 6,
+  "schema_version": 8,
   "runtime_dir": "/home/monad/.monad-version-agent",
   "rpc_endpoint": "127.0.0.1:8080",
-  "monad_rpc_binary": "monad-rpc",
   "monad_node_toml_path": "/home/monad/monad-bft/config/node.toml",
   "validator_keystore_path": "/home/monad/monad-bft/config/id-secp",
   "validator_keystore_binary": "monad-keystore",
   "chain_gateway_mode": "mock",
+  "policy_source": "installer",
   "registry_method_is_attested": "hasAttestFirst",
   "registry_method_latest_version": "getLatestVersion",
   "registry_method_next_nonce": "getNextNonce",
@@ -14,6 +14,7 @@
   "registry_method_attest_update": "attestUpdate",
   "confirmation_timeout_secs": 120,
   "attestation_deadline_window_secs": 300,
+  "release_ttl_cap_hours": 240,
   "chain_id": null,
   "validator_id": null,
   "validator_secp_pubkey": null

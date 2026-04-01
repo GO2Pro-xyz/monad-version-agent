@@ -76,6 +76,21 @@ pub fn recover_ethereum_address(
     Ok(public_key_to_eth_address(&pubkey))
 }
 
+pub fn ethereum_address_from_compressed_pubkey(raw_pubkey_hex: &str) -> Result<String, AppError> {
+    let normalized = raw_pubkey_hex.trim().trim_start_matches("0x");
+    if normalized.len() != 66 {
+        return Err(AppError::Crypto(format!(
+            "invalid compressed pubkey length {}, expected 66 hex chars",
+            normalized.len()
+        )));
+    }
+
+    let decoded = hex::decode(normalized)?;
+    let pubkey =
+        PublicKey::from_slice(&decoded).map_err(|error| AppError::Crypto(error.to_string()))?;
+    Ok(public_key_to_eth_address(&pubkey))
+}
+
 fn normalize_private_key(raw_private_key: &str) -> Result<[u8; 32], AppError> {
     let key = raw_private_key.trim().trim_start_matches("0x");
     if key.len() != 64 {

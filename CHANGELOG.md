@@ -5,6 +5,49 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-03-31
+### Added
+- Problematic queue archive file `<runtime_dir>/release-queue-problematic.json` (derived from the active release queue path).
+- Quarantine snapshot schema for problematic queue heads: `payload`, `payload_hash`, `signature`, `metadata`, `status`, `secp_pub_key`, and `integrity_error`.
+
+### Changed
+- For `payload_hash` mismatches with non-matching `policy.updated_at` vs queue-head `detected_at`, the agent now archives the corrupted head, removes it from the active queue, and continues processing without breaking the run.
+- Release-framework tests and operational docs were updated for the quarantine flow.
+
+## [1.3.0] - 2026-03-30
+### Added
+- Automatic queue-head self-heal when `payload_hash` mismatches and `policy.updated_at == queue_head.detected_at`: the head is rebuilt from `update-policy.json` and reprocessed in the same run.
+- Integration coverage for self-heal paths (both immediate submit and wait-exit outcomes).
+
+### Changed
+- Queue-head integrity checks now run before wait-policy exit logic, preventing corrupted heads from repeatedly blocking execution until TTL expiration.
+
+## [1.2.0] - 2026-03-30
+### Added
+- Head-only FIFO release processing loop with safe dequeue via on-chain `getLatestVersion` confirmation and submit/reconcile handling for `attestFirst`/`attestUpdate`.
+- Freeze-stage queue snapshots per release record: `payload` (`detected_at`, `release_tag`, `release_hash`), `payload_hash`, `signature`, `metadata`, `status`.
+- New release-framework integration tests for enqueue ordering, wait behavior, safe dequeue, and submit flows.
+
+### Changed
+- Canonical release timestamping now uses `update-policy.json.updated_at` as `detected_at` across queue and on-chain payload composition.
+- Wait-policy evaluation follows the final color/mode rules (`green`, `orange`, `red`, `red_silent`) with default floors, requested TTL override-up behavior, and hard cap enforcement (`cap=240`).
+- Runtime execution is consistently one-shot per launch: process one full pass and exit without internal wait loops.
+
+## [1.1.0] - 2026-03-30
+### Added
+- New policy source based on `update-policy.json` with strict schema parsing/validation and bootstrap-driven path resolution.
+- New persistent release queue storage (`release-queue.json`) under runtime directory control.
+- Bootstrap/runtime config extensions for policy and queue paths plus TTL cap (`release_ttl_cap_hours`).
+
+### Changed
+- Agent workflow was rewritten to the policy+queue framework (replacing the previous startup reconcile/version-source model).
+- Release values are sourced from policy (`release_tag`, `release_hash`) instead of runtime command probing.
+
+### Removed
+- Legacy `monad-rpc --version` sourcing path.
+- Legacy pending-state/startup reconcile implementation.
+- Legacy `AGENT_RUN_ONCE=true` logic branch.
+
 ## [1.0.0] - 2026-03-17
 ### Added
 - CLI flags `--help` and `--version` for `validator-version-agent`.

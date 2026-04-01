@@ -1,82 +1,50 @@
 # Runbook
 
-This runbook covers local execution and one-shot integration on a validator host.
+This runbook covers deployment and one-shot execution for the Release Code Framework agent.
 
-## Host preparation
+## Host Preparation
 
 ```bash
-# 1) Install git and base packages
 sudo apt update
 sudo apt install -y git curl build-essential pkg-config libssl-dev ca-certificates
-
-# 2) Install Rust via rustup
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# 3) Load cargo into the current shell session
 source "$HOME/.cargo/env"
-
-# 4) Verify rust/cargo availability
 rustc --version
 cargo --version
-
-# 5) Clone the repository
-git clone https://github.com/GO2Pro-xyz/monad-version-agent.git
-
-# 6) Enter the project directory
-cd monad-version-agent
 ```
 
 ## Prerequisites
 
-Verify the required binaries are available:
+Verify required binaries:
 
 ```bash
-monad-rpc --version
 monad-keystore --help >/dev/null
 cargo --version
 ```
 
-Optional checks:
+Optional:
 
 ```bash
 forge --version
 ```
 
-## Configure the agent
-
-Create the runtime directory:
+## Configure Runtime
 
 ```bash
 mkdir -p /home/monad/.monad-version-agent
 chmod 700 /home/monad/.monad-version-agent
-```
-
-Install the runtime files:
-
-```bash
 cp .env.example /home/monad/.monad-version-agent/agent.env
 cp bootstrap/agent-bootstrap-state.json /home/monad/.monad-version-agent/bootstrap-state.json
 cp contracts/version-registry.abi.json /home/monad/.monad-version-agent/version-registry.abi.json
 chmod 600 /home/monad/.monad-version-agent/agent.env
 ```
 
-Set the required values in `/home/monad/.monad-version-agent/agent.env`:
+Set required env values in `/home/monad/.monad-version-agent/agent.env`:
 
 - `TX_SENDER_PRIVATE_KEY`
 - `REGISTRY_CONTRACT_ADDRESS`
 
-Review `/home/monad/.monad-version-agent/bootstrap-state.json` before the first run. The defaults are enough for local `mock` mode, but production usually needs at least:
-
-- the desired `runtime_dir`
-- `chain_gateway_mode = "rpc"`
-- a valid `registry_abi_path` or the default ABI at `<runtime_dir>/version-registry.abi.json`
-- the correct RPC endpoint (`rpc_endpoint`)
-- the right keystore and `node.toml` paths
-- writable paths under `runtime_dir`
-
-`rpc_endpoint` accepts either a full URL (`https://testnet-rpc.monad.xyz`) or host:port (`127.0.0.1:8080`). If the scheme is omitted, the agent prepends `http://`.
-
-The agent reads the validator keystore password only from `KEYSTORE_PASSWORD`. By default it loads that value from `/home/monad/.env`, so make sure that file contains:
+Ensure `/home/monad/.env` contains:
 
 - `KEYSTORE_PASSWORD`
 
@@ -86,82 +54,67 @@ Recommended permissions:
 chmod 600 /home/monad/.env
 ```
 
-## First run
+## Policy File
 
-Build the binary:
+Installer writes policy to:
+
+- `/home/monad/.monad-version-agent/update-policy.json`
+
+Expected schema:
+
+```json
+{
+  "schema_version": 1,
+  "release_tag": "v1.2.3",
+  "release_hash": "0a9cbb8227207a7b33ddf5caf7bd796e855df99f",
+  "color_code": "red",
+  "policy_mode": "hold",
+  "ttl_hours": 48,
+  "updated_at": "1774855499"
+}
+```
+
+## First Build and Run
 
 ```bash
 cargo build --release
-```
-
-Install the binary:
-
-```bash
 sudo install -m 0755 target/release/validator-version-agent /usr/local/bin/validator-version-agent
+/usr/local/bin/validator-version-agent
 ```
 
-Run one reconciliation pass:
+## Execution Model
+
+Each launch performs one full pass and exits:
+
+1. load config and identity
+2. read and validate `update-policy.json`
+3. enqueue only if `updated_at` is strictly increasing
+4. process queue from head only
+5. submit eligible head entries
+6. dequeue only after `getLatestVersion` confirms exact version
+7. exit
+
+If the queue head still requires waiting (`release_at_unix` not reached), agent exits immediately. No internal waiting loop is used.
+
+## Logs and Outcomes
+
+Process logs are emitted through `tracing`.
+
+Optional file persistence:
 
 ```bash
-AGENT_RUN_ONCE=true /usr/local/bin/validator-version-agent
+AGENT_SAVE_LOGS=true /usr/local/bin/validator-version-agent
 ```
 
-What to expect on the first start:
+Main outcomes to watch:
 
-1. The agent loads bootstrap state.
-2. Missing `chain_id`, `validator_id`, and `validator_secp_pubkey` are discovered automatically.
-3. The staking mapping is validated.
-4. The current `monad-rpc` version is compared with the on-chain record.
-5. The agent either writes the initial attestation, writes an update, or exits with no write.
+- `run outcome=noop` (queue empty)
+- `run outcome=waiting` (head not releasable yet)
+- `queue head submitted ...` (transaction confirmed)
+- `safe dequeue ...` (on-chain confirmation + removal)
+- `run outcome=warning-exit ...` (safe stop on unresolved condition)
 
-For local validation without contract writes, keep `chain_gateway_mode` set to `mock`.
-
-## Integration model
-
-The binary is intended to be launched by an external update process:
-
-```bash
-AGENT_RUN_ONCE=true /usr/local/bin/validator-version-agent
-```
-
-Each launch performs exactly one reconciliation pass:
-
-1. load config and cached bootstrap/state files
-2. validate the current validator identity against staking
-3. read the local `monad-rpc` version
-4. reconcile it against the on-chain tuple state
-5. either submit the required transaction or exit with no transaction
-
-There is no internal polling loop and no bundled service unit.
-
-## Logs and outcomes
-
-The binary writes logs to the process output stream via `tracing`.
-
-If `AGENT_SAVE_LOGS=true` is present in the environment or in `agent.env`, the agent also writes every run to `<runtime_dir>/logs/<unix_timestamp>.log`, where `runtime_dir` comes from bootstrap state. The logs directory is created automatically if missing.
-
-Important final outcomes are logged explicitly:
-
-- `run outcome=noop` when the on-chain version already matches the local version
-- `run outcome=submitted` when a transaction was confirmed
-- `run outcome=reconciled` when a prior submission already landed on-chain and the agent only updated local state
-- `run outcome=warning-exit` when reconciliation could not safely continue
-
-Runtime failures are logged and the process exits instead of staying resident. For integration, the caller should treat the logs as the source of truth for whether the run was a no-op, a confirmed submit, or a warning exit.
-
-If the caller already stores child process logs, no separate log file is required. If you prefer agent-managed file persistence, use:
-
-```bash
-AGENT_RUN_ONCE=true AGENT_SAVE_LOGS=true /usr/local/bin/validator-version-agent
-```
-
-If host-level persistence should be handled externally instead, redirect both streams:
-
-```bash
-AGENT_RUN_ONCE=true /usr/local/bin/validator-version-agent >> /var/log/validator-version-agent.log 2>&1
-```
-
-## Contract test commands
+## Testing
 
 Rust tests:
 
@@ -177,53 +130,45 @@ FOUNDRY_OFFLINE=true forge test
 
 ## Troubleshooting
 
-### Mapping mismatch
-
-Symptoms: the one-shot run exits after logging an identity mapping error.
+### Policy parse errors
 
 Check:
 
-1. `validator_keystore_path` and keystore password
-2. local RPC reachability
-3. the cached `validator_id` and `validator_secp_pubkey` in bootstrap state
-4. staking precompile responses for the current validator
+- file exists at configured `update_policy_path`
+- valid JSON
+- supported `schema_version`
+- non-empty `release_tag` and hex `release_hash`
+- valid enum values for `color_code` and `policy_mode`
 
-If the cached identity is stale, fix the underlying node or staking issue and run the binary again. The agent will refresh bootstrap state when it can validate the mapping again.
+### Queue does not advance
 
-### Keystore recovery failure
+Check head entry:
+
+- whether `release_at_unix` is in the future
+- integrity validity (`payload_hash`, signature, signer identity)
+- whether on-chain already has the exact payload
+- whether the head was quarantined into `<runtime_dir>/release-queue-problematic.json`
+
+For a quarantined record, review:
+
+- `secp_pub_key` used for signing
+- full queue snapshot fields (`payload`, `payload_hash`, `signature`, `metadata`, `status`)
+- `integrity_error` reason
+
+### Signature / identity mismatch
 
 Check:
 
-1. `monad-keystore` is installed and executable
-2. keystore file permissions
-3. the password source
+- `validator_keystore_path`
+- `KEYSTORE_PASSWORD`
+- staking mapping for validator tuple
+- recovered secp pubkey against bootstrap identity
 
-A manual recovery command is often the fastest check:
+### RPC / contract issues
 
-```bash
-monad-keystore recover \
-  --keystore-path /home/monad/monad-bft/config/id-secp \
-  --password "$KEYSTORE_PASSWORD" \
-  --key-type secp
-```
+For `rpc` mode validate:
 
-### Version parse failure
-
-Check the raw command output:
-
-```bash
-monad-rpc --version
-```
-
-The agent expects the first non-empty line to contain a JSON payload with `tag` and `commit`.
-
-### RPC or contract issues
-
-For `rpc` mode, verify:
-
-1. `REGISTRY_CONTRACT_ADDRESS`
-2. `registry_abi_path`
-3. method override names in bootstrap state
-4. RPC connectivity to the execution node
-
-If a submit times out, inspect the run logs and compare the latest on-chain tuple state before retrying manual changes. The agent already performs an on-chain reconciliation before its automatic retry during the same launch.
+- `REGISTRY_CONTRACT_ADDRESS`
+- `registry_abi_path`
+- method override names
+- node RPC connectivity and confirmation behavior

@@ -25,7 +25,6 @@ REQUIRED ENV:
 
 OPTIONAL ENV:
   AGENT_BOOTSTRAP_STATE_PATH (default: /home/monad/.monad-version-agent/bootstrap-state.json)
-  AGENT_RUN_ONCE=true (compatibility flag; the binary already runs one pass and exits)
   AGENT_SAVE_LOGS=true (write per-run logs to <runtime_dir>/logs/<unix_timestamp>.log)
 ";
 

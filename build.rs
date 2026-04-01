@@ -5,10 +5,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AGENT_BUILD_COMMIT");
     println!("cargo:rerun-if-env-changed=AGENT_BUILD_TAG");
 
-    if let Some(commit) = read_non_empty_env("AGENT_BUILD_COMMIT").or_else(|| git_output(&["rev-parse", "--short=12", "HEAD"])) {
+    if let Some(commit) = read_non_empty_env("AGENT_BUILD_COMMIT")
+        .or_else(|| git_output(&["rev-parse", "--short=12", "HEAD"]))
+    {
         println!("cargo:rustc-env=AGENT_BUILD_COMMIT={commit}");
     }
-    if let Some(tag) = read_non_empty_env("AGENT_BUILD_TAG").or_else(|| git_output(&["describe", "--tags", "--exact-match"])) {
+    if let Some(tag) = read_non_empty_env("AGENT_BUILD_TAG")
+        .or_else(|| git_output(&["describe", "--tags", "--exact-match"]))
+    {
         println!("cargo:rustc-env=AGENT_BUILD_TAG={tag}");
     }
 }

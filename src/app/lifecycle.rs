@@ -3,28 +3,23 @@ use crate::chain::contract_client::{
 };
 use crate::chain::signer::{SignatureBundle, Signer};
 use crate::chain::tx_builder::{
-    SignedVersionPayload, VersionPayload, build_attestation_digest_hex, build_version_payload,
+    SignedVersionPayload, VersionPayload, build_attestation_digest_hex,
 };
-use crate::config::env::{AgentConfig, ChainGatewayMode};
+use crate::config::env::{AgentConfig, ChainGatewayMode, PolicySourceMode};
 use crate::errors::AppError;
 use crate::keystore::recover::KeystoreRecoverer;
+use crate::release::policy::{
+    PolicyDecision, PolicyFileReader, UpdatePolicy, evaluate_wait_policy,
+};
+use crate::release::queue::{
+    ProblematicReleaseQueueEntry, ReleaseMetadata, ReleasePayload, ReleaseQueueEntry,
+    ReleaseQueueState, ReleaseQueueStatus, ReleaseQueueStore, ReleaseSignature,
+    hash_release_payload, verify_release_queue_entry_integrity,
+};
 use crate::staking::precompile_client::StakingPrecompileClient;
 use crate::staking::validator_lookup::ValidatorLookupService;
-use crate::state::file_store::StateStore;
-use crate::state::schema::AgentState;
-use crate::version::monad_rpc_version::{MonadRpcVersion, MonadRpcVersionReader};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
-
-pub trait VersionProvider {
-    fn read_version(&self) -> Result<MonadRpcVersion, AppError>;
-}
-
-impl VersionProvider for MonadRpcVersionReader {
-    fn read_version(&self) -> Result<MonadRpcVersion, AppError> {
-        self.read()
-    }
-}
 
 pub trait IdentityProvider {
     fn resolve_identity(&self) -> Result<IdentityTuple, AppError>;
@@ -138,7 +133,7 @@ impl PayloadSigner for KeystorePayloadSigner {
 pub fn run() -> Result<(), AppError> {
     let config = AgentConfig::load()?;
     info!(
-        "starting validator version agent one-shot reconciliation (rpc={})",
+        "starting validator version agent one-shot release processing (rpc={})",
         config.resolved_rpc_endpoint(),
     );
     info!(
@@ -153,7 +148,19 @@ pub fn run() -> Result<(), AppError> {
         "bootstrap state path: {}",
         config.bootstrap_state_path.display()
     );
-    info!("technical state path: {}", config.state_path.display());
+    info!(
+        "policy source mode: {}",
+        policy_source_name(config.policy_source_mode)
+    );
+    info!(
+        "update policy path: {}",
+        config.update_policy_path.display()
+    );
+    info!(
+        "release queue path: {}",
+        config.release_queue_path.display()
+    );
+    info!("ttl cap (hours): {}", config.release_ttl_cap_hours);
     info!("configured chain_id: {}", config.chain_id);
     info!("configured validator_id: {}", config.validator_id);
     info!(
@@ -173,10 +180,6 @@ pub fn run() -> Result<(), AppError> {
         config.tx_sender_private_key.len()
     );
 
-    let state_store = StateStore::new(config.state_path.clone());
-    let mut state = state_store.load_or_default()?;
-
-    let version_reader = MonadRpcVersionReader::new(config.monad_rpc_binary.clone());
     let keystore_recoverer = KeystoreRecoverer::new(config.validator_keystore_binary.clone());
     let staking_client = StakingPrecompileClient::new(config.resolved_rpc_endpoint().to_string());
     let lookup_service = ValidatorLookupService::new(staking_client);
@@ -214,10 +217,15 @@ pub fn run() -> Result<(), AppError> {
         }
     };
 
-    startup_reconcile_once(
-        &mut state,
-        &state_store,
-        &version_reader,
+    let queue_store = ReleaseQueueStore::new(config.release_queue_path.clone());
+    let policy_reader = match config.policy_source_mode {
+        PolicySourceMode::Installer => PolicyFileReader::new(config.update_policy_path.clone()),
+    };
+
+    process_release_framework_once(
+        &queue_store,
+        &policy_reader,
+        config.release_ttl_cap_hours,
         &identity_provider,
         &payload_signer,
         chain_gateway.as_ref(),
@@ -230,10 +238,16 @@ pub fn run() -> Result<(), AppError> {
     Ok(())
 }
 
-pub fn startup_reconcile_once(
-    state: &mut AgentState,
-    state_store: &StateStore,
-    version_provider: &dyn VersionProvider,
+fn policy_source_name(mode: PolicySourceMode) -> &'static str {
+    match mode {
+        PolicySourceMode::Installer => "installer",
+    }
+}
+
+pub fn process_release_framework_once(
+    queue_store: &ReleaseQueueStore,
+    policy_reader: &PolicyFileReader,
+    ttl_cap_hours: u64,
     identity_provider: &dyn IdentityProvider,
     payload_signer: &dyn PayloadSigner,
     chain_gateway: &dyn ChainGateway,
@@ -241,23 +255,215 @@ pub fn startup_reconcile_once(
     chain_id: u64,
     attestation_deadline_window_secs: u64,
 ) -> Result<(), AppError> {
-    info!("running cold-start reconciliation");
-    let current_version = version_provider.read_version()?;
+    let identity = identity_provider.resolve_identity()?;
     info!(
-        "read local monad-rpc version: tag={}, commit={}",
-        current_version.monad_rpc_tag, current_version.monad_rpc_commit
+        "validated identity tuple: validator_id={}, secp_pubkey={}",
+        identity.validator_id, identity.validator_secp_pubkey
     );
-    sync_current_version(
-        state,
-        state_store,
-        &current_version,
-        identity_provider,
+
+    let mut queue_state = queue_store.load_or_default()?;
+    let policy = policy_reader.read()?;
+    let policy_decision = evaluate_wait_policy(&policy, ttl_cap_hours)?;
+
+    let last_updated_at = queue_state
+        .entries
+        .last()
+        .map(|entry| entry.metadata.updated_at)
+        .unwrap_or(0);
+
+    if policy.updated_at > last_updated_at {
+        let frozen_entry = freeze_entry_from_policy(
+            &policy,
+            &policy_decision,
+            ttl_cap_hours,
+            &identity,
+            payload_signer,
+        )?;
+        queue_state.entries.push(frozen_entry);
+
+        queue_store.save_atomic(&queue_state)?;
+        info!(
+            "enqueued release record: queue_len={} updated_at={} release_at_unix={} effective_ttl_hours={}",
+            queue_state.entries.len(),
+            policy.updated_at,
+            policy_decision.release_at_unix,
+            policy_decision.effective_ttl_hours
+        );
+    } else {
+        info!(
+            "skipping enqueue: policy.updated_at={} is not greater than queue tail updated_at={}",
+            policy.updated_at, last_updated_at
+        );
+    }
+
+    process_queue_head_to_tail(
+        &mut queue_state,
+        queue_store,
+        &policy,
+        &policy_decision,
+        ttl_cap_hours,
         payload_signer,
         chain_gateway,
+        &identity,
         contract_address,
         chain_id,
         attestation_deadline_window_secs,
     )
+}
+
+fn process_queue_head_to_tail(
+    queue_state: &mut ReleaseQueueState,
+    queue_store: &ReleaseQueueStore,
+    policy: &UpdatePolicy,
+    policy_decision: &PolicyDecision,
+    ttl_cap_hours: u64,
+    payload_signer: &dyn PayloadSigner,
+    chain_gateway: &dyn ChainGateway,
+    identity: &IdentityTuple,
+    contract_address: &str,
+    chain_id: u64,
+    attestation_deadline_window_secs: u64,
+) -> Result<(), AppError> {
+    loop {
+        let Some(head) = queue_state.entries.first().cloned() else {
+            info!("run outcome=noop reason=release_queue_empty");
+            return Ok(());
+        };
+
+        if let Err(error) = verify_release_queue_entry_integrity(&head, identity) {
+            let computed_payload_hash = hash_release_payload(&head.payload)?;
+            let payload_hash_mismatch =
+                normalize_hex(&computed_payload_hash) != normalize_hex(&head.payload_hash);
+            if payload_hash_mismatch && policy.updated_at == head.payload.detected_at {
+                warn!(
+                    "detected payload hash mismatch for queue head with matching policy.updated_at={}, rebuilding head entry from policy",
+                    policy.updated_at
+                );
+                let rebuilt_head = freeze_entry_from_policy(
+                    policy,
+                    policy_decision,
+                    ttl_cap_hours,
+                    identity,
+                    payload_signer,
+                )?;
+                // Replace corrupted head in-place: insert rebuilt value, then drop bad one.
+                queue_state.entries.insert(0, rebuilt_head);
+                queue_state.entries.remove(1);
+                queue_store.save_atomic(queue_state)?;
+                continue;
+            }
+            if payload_hash_mismatch && policy.updated_at != head.payload.detected_at {
+                let problematic_store = queue_store.problematic_entries_store();
+                problematic_store.append(ProblematicReleaseQueueEntry {
+                    secp_pub_key: identity.validator_secp_pubkey.clone(),
+                    payload: head.payload.clone(),
+                    payload_hash: head.payload_hash.clone(),
+                    signature: head.signature.clone(),
+                    metadata: head.metadata.clone(),
+                    status: head.status.clone(),
+                    integrity_error: error.to_string(),
+                })?;
+                warn!(
+                    "quarantined queue head after payload hash mismatch with non-matching policy.updated_at (policy.updated_at={}, queue_head_detected_at={}); removing head and continuing",
+                    policy.updated_at, head.payload.detected_at
+                );
+                queue_state.entries.remove(0);
+                queue_store.save_atomic(queue_state)?;
+                continue;
+            }
+            return Err(error);
+        }
+
+        let desired_payload = queued_payload_to_chain_payload(&head);
+        let chain_state = fetch_chain_tuple_state(chain_gateway, identity)?;
+        log_chain_state("queue-head", &chain_state);
+        if let Some(onchain_latest) = chain_state.latest.as_ref() {
+            if payload_matches_payload(&desired_payload, onchain_latest) {
+                info!(
+                    "safe dequeue: queue head already confirmed on-chain (detected_at={}, tag={}, hash={})",
+                    head.payload.detected_at, head.payload.release_tag, head.payload.release_hash
+                );
+                queue_state.entries.remove(0);
+                queue_store.save_atomic(queue_state)?;
+                continue;
+            }
+        }
+
+        let now_unix = now_unix()?;
+        if now_unix < head.metadata.release_at_unix {
+            info!(
+                "run outcome=waiting reason=ttl_not_elapsed now_unix={} release_at_unix={} queue_head_updated_at={}",
+                now_unix, head.metadata.release_at_unix, head.metadata.updated_at
+            );
+            return Ok(());
+        }
+
+        let submit_outcome = submit_queue_payload_with_safe_retry(
+            payload_signer,
+            chain_gateway,
+            identity,
+            desired_payload.clone(),
+            contract_address,
+            chain_id,
+            attestation_deadline_window_secs,
+        )?;
+
+        match submit_outcome {
+            SyncSubmitOutcome::Submitted {
+                payload,
+                tx_hash,
+                action,
+            } => info!(
+                "queue head submitted action={} tx_hash={} detected_at={} tag={} hash={}",
+                action_name(action),
+                tx_hash,
+                payload.attested_at_unix,
+                payload.monad_rpc_tag,
+                payload.monad_rpc_commit
+            ),
+            SyncSubmitOutcome::Reconciled { payload } => info!(
+                "queue head reconciled as already on-chain (detected_at={}, tag={}, hash={})",
+                payload.attested_at_unix, payload.monad_rpc_tag, payload.monad_rpc_commit
+            ),
+        }
+
+        let refreshed_chain_state = fetch_chain_tuple_state(chain_gateway, identity)?;
+        if let Some(onchain_latest) = refreshed_chain_state.latest.as_ref() {
+            if payload_matches_payload(&desired_payload, onchain_latest) {
+                info!(
+                    "safe dequeue after on-chain confirmation (detected_at={}, tag={}, hash={})",
+                    desired_payload.attested_at_unix,
+                    desired_payload.monad_rpc_tag,
+                    desired_payload.monad_rpc_commit
+                );
+                queue_state.entries.remove(0);
+                queue_store.save_atomic(queue_state)?;
+                continue;
+            }
+        }
+
+        warn!(
+            "run outcome=warning-exit reason=onchain_confirmation_missing_for_queue_head detected_at={} tag={} hash={}",
+            desired_payload.attested_at_unix,
+            desired_payload.monad_rpc_tag,
+            desired_payload.monad_rpc_commit
+        );
+        return Ok(());
+    }
+}
+
+fn queued_payload_to_chain_payload(entry: &ReleaseQueueEntry) -> VersionPayload {
+    VersionPayload {
+        attested_at_unix: entry.payload.detected_at,
+        monad_rpc_tag: entry.payload.release_tag.clone(),
+        monad_rpc_commit: entry.payload.release_hash.clone(),
+    }
+}
+
+fn payload_matches_payload(left: &VersionPayload, right: &VersionPayload) -> bool {
+    left.attested_at_unix == right.attested_at_unix
+        && left.monad_rpc_tag == right.monad_rpc_tag
+        && left.monad_rpc_commit == right.monad_rpc_commit
 }
 
 #[derive(Debug, Clone)]
@@ -285,98 +491,42 @@ enum SyncSubmitOutcome {
     },
 }
 
-fn sync_current_version(
-    state: &mut AgentState,
-    state_store: &StateStore,
-    current_version: &MonadRpcVersion,
-    identity_provider: &dyn IdentityProvider,
+fn submit_queue_payload_with_safe_retry(
     payload_signer: &dyn PayloadSigner,
     chain_gateway: &dyn ChainGateway,
+    identity: &IdentityTuple,
+    desired_payload: VersionPayload,
     contract_address: &str,
     chain_id: u64,
     attestation_deadline_window_secs: u64,
-) -> Result<(), AppError> {
-    let identity = identity_provider.resolve_identity()?;
-    info!(
-        "validated identity tuple: validator_id={}, secp_pubkey={}",
-        identity.validator_id, identity.validator_secp_pubkey
-    );
-    let initial_chain_state = fetch_chain_tuple_state(chain_gateway, &identity)?;
-    log_chain_state("initial", &initial_chain_state);
-
+) -> Result<SyncSubmitOutcome, AppError> {
+    let initial_chain_state = fetch_chain_tuple_state(chain_gateway, identity)?;
     if let Some(onchain_latest) = initial_chain_state.latest.as_ref() {
-        if version_matches_payload(current_version, onchain_latest) {
-            info!(
-                "no transaction required: on-chain version already matches local version (tag={}, commit={})",
-                onchain_latest.monad_rpc_tag, onchain_latest.monad_rpc_commit
-            );
-            apply_state_sync(state, onchain_latest, None, None)?;
-            state_store.save_atomic(state)?;
-            info!("run outcome=noop state_reconciled=true");
-            return Ok(());
+        if payload_matches_payload(&desired_payload, onchain_latest) {
+            return Ok(SyncSubmitOutcome::Reconciled {
+                payload: onchain_latest.clone(),
+            });
         }
     }
 
-    let desired_payload =
-        desired_payload_for_version(state, current_version, initial_chain_state.latest.as_ref())?;
-    info!(
-        "prepared desired payload: attested_at_unix={}, tag={}, commit={}",
-        desired_payload.attested_at_unix,
-        desired_payload.monad_rpc_tag,
-        desired_payload.monad_rpc_commit
-    );
-    persist_pending_payload(state, &desired_payload);
-    state_store.save_atomic(state)?;
-    info!("persisted pending payload to state store before submit");
+    validate_attested_at_unix(&desired_payload, initial_chain_state.latest.as_ref())?;
 
-    let outcome = submit_with_safe_retry(
+    submit_with_safe_retry(
         payload_signer,
         chain_gateway,
-        &identity,
-        current_version,
+        identity,
         desired_payload,
         initial_chain_state,
         contract_address,
         chain_id,
         attestation_deadline_window_secs,
-    )?;
-
-    match outcome {
-        SyncSubmitOutcome::Submitted {
-            payload,
-            tx_hash,
-            action,
-        } => {
-            info!(
-                "run outcome=submitted action={} tx_hash={} tag={} commit={}",
-                action_name(action),
-                tx_hash,
-                payload.monad_rpc_tag,
-                payload.monad_rpc_commit
-            );
-            match action {
-                SyncAction::AttestFirst => apply_state_sync(state, &payload, Some(tx_hash), None)?,
-                SyncAction::Update => apply_state_sync(state, &payload, None, Some(tx_hash))?,
-            }
-        }
-        SyncSubmitOutcome::Reconciled { payload } => {
-            info!(
-                "run outcome=reconciled on-chain version already present after retry path (tag={}, commit={})",
-                payload.monad_rpc_tag, payload.monad_rpc_commit
-            );
-            apply_state_sync(state, &payload, None, None)?;
-        }
-    }
-
-    state_store.save_atomic(state)?;
-    Ok(())
+    )
 }
 
 fn submit_with_safe_retry(
     payload_signer: &dyn PayloadSigner,
     chain_gateway: &dyn ChainGateway,
     identity: &IdentityTuple,
-    current_version: &MonadRpcVersion,
     desired_payload: VersionPayload,
     initial_chain_state: ChainTupleState,
     contract_address: &str,
@@ -409,11 +559,11 @@ fn submit_with_safe_retry(
                 action_name(initial_action),
                 receipt.tx_hash
             );
-            return Ok(SyncSubmitOutcome::Submitted {
+            Ok(SyncSubmitOutcome::Submitted {
                 payload: desired_payload,
                 tx_hash: receipt.tx_hash,
                 action: initial_action,
-            });
+            })
         }
         Err(first_error) => {
             warn!(
@@ -423,7 +573,7 @@ fn submit_with_safe_retry(
             let refreshed_chain_state = fetch_chain_tuple_state(chain_gateway, identity)?;
             log_chain_state("refreshed-after-first-failure", &refreshed_chain_state);
             if let Some(onchain_latest) = refreshed_chain_state.latest.as_ref() {
-                if version_matches_payload(current_version, onchain_latest) {
+                if payload_matches_payload(&desired_payload, onchain_latest) {
                     info!(
                         "target version already present on-chain after first submission failure; skipping resend"
                     );
@@ -470,7 +620,7 @@ fn submit_with_safe_retry(
                     let final_chain_state = fetch_chain_tuple_state(chain_gateway, identity)?;
                     log_chain_state("final-after-retry-failure", &final_chain_state);
                     if let Some(onchain_latest) = final_chain_state.latest.as_ref() {
-                        if version_matches_payload(current_version, onchain_latest) {
+                        if payload_matches_payload(&desired_payload, onchain_latest) {
                             info!(
                                 "target version appeared on-chain after retry failure; skipping further resend"
                             );
@@ -514,31 +664,6 @@ fn fetch_chain_tuple_state(
         next_nonce,
         latest,
     })
-}
-
-fn desired_payload_for_version(
-    state: &AgentState,
-    current_version: &MonadRpcVersion,
-    latest_onchain: Option<&VersionPayload>,
-) -> Result<VersionPayload, AppError> {
-    if let Some(payload) = pending_payload(state) {
-        if version_matches_payload(current_version, &payload) {
-            info!(
-                "reusing pending payload from local state: attested_at_unix={}, tag={}, commit={}",
-                payload.attested_at_unix, payload.monad_rpc_tag, payload.monad_rpc_commit
-            );
-            validate_attested_at_unix(&payload, latest_onchain)?;
-            return Ok(payload);
-        }
-    }
-
-    let payload = build_version_payload(current_version, now_unix()?)?;
-    info!(
-        "built new payload from current version observation: attested_at_unix={}, tag={}, commit={}",
-        payload.attested_at_unix, payload.monad_rpc_tag, payload.monad_rpc_commit
-    );
-    validate_attested_at_unix(&payload, latest_onchain)?;
-    Ok(payload)
 }
 
 fn sign_payload(
@@ -592,52 +717,6 @@ fn submit_signed(
         SyncAction::AttestFirst => chain_gateway.submit_attest_first(identity, payload),
         SyncAction::Update => chain_gateway.submit_version_update(identity, payload),
     }
-}
-
-fn apply_state_sync(
-    state: &mut AgentState,
-    payload: &VersionPayload,
-    attest_tx_hash: Option<String>,
-    update_tx_hash: Option<String>,
-) -> Result<(), AppError> {
-    state.last_observed_monad_rpc_tag = Some(payload.monad_rpc_tag.clone());
-    state.last_observed_monad_rpc_commit = Some(payload.monad_rpc_commit.clone());
-    state.last_onchain_monad_rpc_tag = Some(payload.monad_rpc_tag.clone());
-    state.last_onchain_monad_rpc_commit = Some(payload.monad_rpc_commit.clone());
-    if let Some(hash) = attest_tx_hash {
-        state.last_attest_tx_hash = Some(hash);
-    }
-    if let Some(hash) = update_tx_hash {
-        state.last_update_tx_hash = Some(hash);
-    }
-    state.last_successful_sync_unix = Some(now_unix()?);
-    clear_pending_payload(state);
-    Ok(())
-}
-
-fn persist_pending_payload(state: &mut AgentState, payload: &VersionPayload) {
-    state.pending_monad_rpc_tag = Some(payload.monad_rpc_tag.clone());
-    state.pending_monad_rpc_commit = Some(payload.monad_rpc_commit.clone());
-    state.pending_attested_at_unix = Some(payload.attested_at_unix);
-}
-
-fn clear_pending_payload(state: &mut AgentState) {
-    state.pending_monad_rpc_tag = None;
-    state.pending_monad_rpc_commit = None;
-    state.pending_attested_at_unix = None;
-}
-
-fn pending_payload(state: &AgentState) -> Option<VersionPayload> {
-    Some(VersionPayload {
-        attested_at_unix: state.pending_attested_at_unix?,
-        monad_rpc_tag: state.pending_monad_rpc_tag.clone()?,
-        monad_rpc_commit: state.pending_monad_rpc_commit.clone()?,
-    })
-}
-
-fn version_matches_payload(current_version: &MonadRpcVersion, payload: &VersionPayload) -> bool {
-    current_version.monad_rpc_tag == payload.monad_rpc_tag
-        && current_version.monad_rpc_commit == payload.monad_rpc_commit
 }
 
 fn validate_attested_at_unix(
@@ -702,4 +781,39 @@ fn now_unix() -> Result<u64, AppError> {
 
 fn normalize_hex(value: &str) -> String {
     value.trim().trim_start_matches("0x").to_ascii_lowercase()
+}
+
+fn freeze_entry_from_policy(
+    policy: &UpdatePolicy,
+    policy_decision: &PolicyDecision,
+    ttl_cap_hours: u64,
+    identity: &IdentityTuple,
+    payload_signer: &dyn PayloadSigner,
+) -> Result<ReleaseQueueEntry, AppError> {
+    let payload = ReleasePayload {
+        detected_at: policy.updated_at,
+        release_tag: policy.release_tag.clone(),
+        release_hash: policy.release_hash.clone(),
+    };
+    let payload_hash = hash_release_payload(&payload)?;
+    let signature_bundle = payload_signer.sign_digest_for_identity(identity, &payload_hash)?;
+
+    Ok(ReleaseQueueEntry {
+        payload,
+        payload_hash,
+        signature: ReleaseSignature {
+            signature_hex: signature_bundle.signature_hex,
+            signature_v: signature_bundle.v,
+        },
+        metadata: ReleaseMetadata {
+            updated_at: policy.updated_at,
+            color_code: policy.color_code.clone(),
+            policy_mode: policy.policy_mode.clone(),
+            requested_ttl_hours: policy.ttl_hours,
+            effective_ttl_hours: policy_decision.effective_ttl_hours,
+            release_at_unix: policy_decision.release_at_unix,
+            ttl_cap_hours: ttl_cap_hours.max(1),
+        },
+        status: ReleaseQueueStatus::Queued,
+    })
 }

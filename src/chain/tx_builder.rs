@@ -1,7 +1,6 @@
 use crate::chain::contract_client::IdentityTuple;
 use crate::chain::signer::{SignatureBundle, Signer};
 use crate::errors::AppError;
-use crate::version::monad_rpc_version::MonadRpcVersion;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 
@@ -20,28 +19,6 @@ pub struct SignedVersionPayload {
     pub digest_hex: String,
     pub signature_hex: String,
     pub signature_v: u8,
-}
-
-pub fn build_version_payload(
-    version: &MonadRpcVersion,
-    attested_at_unix: u64,
-) -> Result<VersionPayload, AppError> {
-    if version.monad_rpc_tag.trim().is_empty() {
-        return Err(AppError::ChainGateway(
-            "cannot build payload with empty monad_rpc_tag".to_string(),
-        ));
-    }
-    if version.monad_rpc_commit.trim().is_empty() {
-        return Err(AppError::ChainGateway(
-            "cannot build payload with empty monad_rpc_commit".to_string(),
-        ));
-    }
-
-    Ok(VersionPayload {
-        attested_at_unix,
-        monad_rpc_tag: version.monad_rpc_tag.clone(),
-        monad_rpc_commit: version.monad_rpc_commit.clone(),
-    })
 }
 
 pub fn build_attestation_digest_hex(

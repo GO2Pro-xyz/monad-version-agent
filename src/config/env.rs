@@ -17,6 +17,11 @@ pub enum ChainGatewayMode {
     Rpc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicySourceMode {
+    Installer,
+}
+
 #[derive(Debug, Clone)]
 pub struct RegistryMethodConfig {
     pub is_attested: String,
@@ -34,7 +39,6 @@ pub struct AgentConfig {
     // Monad node scope
     pub rpc_endpoint: String,
     pub chain_id: u64,
-    pub monad_rpc_binary: String,
     pub node_toml_path: PathBuf,
 
     // Validator identity scope
@@ -47,13 +51,16 @@ pub struct AgentConfig {
     // Contract scope
     pub version_registry_contract_address: String,
     pub chain_gateway_mode: ChainGatewayMode,
+    pub policy_source_mode: PolicySourceMode,
     pub registry_abi_path: PathBuf,
     pub registry_method_config: RegistryMethodConfig,
 
     // Agent runtime scope
     pub confirmation_timeout_secs: u64,
     pub attestation_deadline_window_secs: u64,
-    pub state_path: PathBuf,
+    pub release_ttl_cap_hours: u64,
+    pub update_policy_path: PathBuf,
+    pub release_queue_path: PathBuf,
     pub mock_chain_state_path: PathBuf,
     pub bootstrap_state_path: PathBuf,
 }
@@ -87,12 +94,12 @@ impl AgentConfig {
         bootstrap_store.save_atomic(&bootstrap_state)?;
 
         let chain_gateway_mode = parse_chain_gateway_mode(&bootstrap_state.chain_gateway_mode)?;
+        let policy_source_mode = parse_policy_source_mode(&bootstrap_state.policy_source)?;
 
         Ok(Self {
             tx_sender_private_key,
             rpc_endpoint,
             chain_id,
-            monad_rpc_binary: bootstrap_state.monad_rpc_binary.clone(),
             node_toml_path: PathBuf::from(bootstrap_state.monad_node_toml_path.clone()),
             validator_id,
             validator_secp_pubkey,
@@ -101,6 +108,7 @@ impl AgentConfig {
             validator_keystore_binary: bootstrap_state.validator_keystore_binary.clone(),
             version_registry_contract_address,
             chain_gateway_mode,
+            policy_source_mode,
             registry_abi_path: PathBuf::from(bootstrap_state.resolved_registry_abi_path()),
             registry_method_config: RegistryMethodConfig {
                 is_attested: bootstrap_state.registry_method_is_attested.clone(),
@@ -111,7 +119,9 @@ impl AgentConfig {
             },
             confirmation_timeout_secs: bootstrap_state.confirmation_timeout_secs,
             attestation_deadline_window_secs: bootstrap_state.attestation_deadline_window_secs,
-            state_path: PathBuf::from(bootstrap_state.resolved_state_path()),
+            release_ttl_cap_hours: bootstrap_state.release_ttl_cap_hours,
+            update_policy_path: PathBuf::from(bootstrap_state.resolved_update_policy_path()),
+            release_queue_path: PathBuf::from(bootstrap_state.resolved_release_queue_path()),
             mock_chain_state_path: PathBuf::from(bootstrap_state.resolved_mock_chain_state_path()),
             bootstrap_state_path,
         })
@@ -307,6 +317,15 @@ fn parse_chain_gateway_mode(raw: &str) -> Result<ChainGatewayMode, AppError> {
         "rpc" | "onchain" => Ok(ChainGatewayMode::Rpc),
         value => Err(AppError::Config(format!(
             "invalid chain_gateway_mode `{value}` in bootstrap state: expected `mock` or `rpc`"
+        ))),
+    }
+}
+
+fn parse_policy_source_mode(raw: &str) -> Result<PolicySourceMode, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "installer" => Ok(PolicySourceMode::Installer),
+        value => Err(AppError::Config(format!(
+            "invalid policy_source `{value}` in bootstrap state: expected `installer`"
         ))),
     }
 }

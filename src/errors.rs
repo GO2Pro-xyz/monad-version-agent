@@ -49,6 +49,12 @@ pub enum AppError {
     #[error("chain gateway error: {0}")]
     ChainGateway(String),
 
+    #[error("policy error: {0}")]
+    Policy(String),
+
+    #[error("integrity error: {0}")]
+    Integrity(String),
+
     #[error(
         "attested_at_unix {attested_at_unix} must be greater than previous on-chain timestamp {previous_onchain_timestamp}"
     )]

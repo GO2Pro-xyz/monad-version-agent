@@ -12,10 +12,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use validator_version_agent::chain::contract_client::IdentityTuple;
 use validator_version_agent::chain::signer::Signer;
-use validator_version_agent::chain::tx_builder::{
-    build_attestation_digest_hex, build_version_payload,
-};
-use validator_version_agent::version::monad_rpc_version::MonadRpcVersion;
+use validator_version_agent::chain::tx_builder::{VersionPayload, build_attestation_digest_hex};
 
 const VALIDATOR_PRIVATE_KEY: &str =
     "0x4c0883a69102937d6231471b5dbb6204fe5129617082798f7e5f2fa0b4e86f49";
@@ -91,15 +88,11 @@ fn rust_signature_is_accepted_by_solidity_contract() {
             .duration_since(UNIX_EPOCH)
             .expect("unix time should be available")
             .as_secs();
-        let payload = build_version_payload(
-            &MonadRpcVersion {
-                monad_rpc_tag: VERSION_RAW.to_string(),
-                monad_rpc_commit: VERSION_HASH.to_string(),
-                raw_output_line: "".to_string(),
-            },
-            now_unix,
-        )
-        .expect("payload should build");
+        let payload = VersionPayload {
+            attested_at_unix: now_unix,
+            monad_rpc_tag: VERSION_RAW.to_string(),
+            monad_rpc_commit: VERSION_HASH.to_string(),
+        };
 
         let nonce = registry
             .method::<_, u64>(

@@ -1,158 +1,118 @@
 # Architecture
 
-`validator-version-agent` is a one-shot reconciliation binary that reads the local `monad-rpc` version and publishes the required on-chain `VersionRegistry` write only when the registry is stale.
+`validator-version-agent` is a one-shot release processing binary.
 
-The repository keeps four pieces in sync:
+The binary reads installer policy from `update-policy.json`, freezes release data into a local queue, and publishes to `VersionRegistry` in strict FIFO order with integrity checks.
 
-- the local Monad node
-- the validator secp keystore
-- the staking precompile
-- the version registry contract
+## Core Components
 
-## Components
+- `validator-version-agent` (Rust binary): runtime orchestration, queue processing, signing, and submit/reconcile logic.
+- `VersionRegistry` (Solidity): on-chain tuple state, nonce enforcement, deadline checks, staking-based signer verification.
+- Staking precompile (`0x0000000000000000000000000000000000001000`): source of truth for validator secp identity.
 
-- `validator-version-agent` is the Rust binary that reads the local version, resolves validator identity, signs payloads, and submits writes.
-- The tx sender EOA pays gas for contract calls. It is operational infrastructure, not the source of validator authority.
-- `VersionRegistry` stores the latest accepted record for each validator identity tuple and verifies signatures against staking data.
-- The staking precompile at `0x0000000000000000000000000000000000001000` is the source of truth for `validator_id -> secp_pubkey`.
+## Identity Model
 
-## Identity model
-
-The canonical validator identity is the tuple:
+Canonical validator identity tuple:
 
 - `validator_id`
 - `validator_secp_pubkey`
 
-The agent does not send anything unless that tuple is valid at send time.
+Flow:
 
-Identity resolution and validation works like this:
+1. Recover secp pubkey from `id-secp` using `monad-keystore recover`.
+2. Validate `validator_id <-> secp_pubkey` via staking precompile.
+3. Use recovered key for payload signing.
 
-1. Recover the compressed secp256k1 public key from `monad-keystore recover`.
-2. Compare it with the configured or cached `validator_secp_pubkey`.
-3. Validate the `validator_id <-> validator_secp_pubkey` mapping through staking.
-4. If the cached `validator_id` is missing or stale, scan the consensus valset and resolve it again.
+## Policy Source
 
-Any mismatch blocks the send path.
+Current source mode:
 
-## Version source
+- `policy_source = installer`
 
-The only accepted version source is:
+Current file:
 
-```bash
-monad-rpc --version
-```
+- `/home/monad/.monad-version-agent/update-policy.json`
 
-The parser expects the JSON payload embedded in the first non-empty output line and maps fields exactly as follows:
+Fields used by runtime:
 
-- `tag -> monad_rpc_tag -> version_raw`
-- `commit -> monad_rpc_commit -> version_hash`
+- `release_tag`
+- `release_hash`
+- `color_code` (`green | orange | red | red_silent`)
+- `policy_mode` (`immediate | hold`)
+- `ttl_hours`
+- `updated_at`
 
-Example:
+`updated_at` is treated as canonical `detected_at`.
 
-```text
-monad-rpc {"commit":"0a9cbb8227207a7b33ddf5caf7bd796e855df99f","tag":"v0.13.0","branch":"","modified":true}
-```
+## TTL Policy Engine
 
-## Configuration
+Rules:
 
-Configuration is split between `agent.env` and bootstrap state.
+- `green` => immediate (`ttl=0`)
+- `orange` => default `24h`, only when `policy_mode=hold`
+- `red` => default `48h`, only when `policy_mode=hold`
+- `red_silent` => default `72h`, always hold
+- `ttl_hours` below default is ignored (default floor)
+- `ttl_hours` above default is applied (override up)
+- final TTL is capped by `release_ttl_cap_hours` (default `240`)
 
-Manual values live in `/home/monad/.monad-version-agent/agent.env`:
+Release eligibility is computed as:
 
-- `TX_SENDER_PRIVATE_KEY`
-- `REGISTRY_CONTRACT_ADDRESS`
+- `release_at_unix = detected_at + effective_ttl_hours * 3600`
 
-Runtime defaults and cached discovery data live in `/home/monad/.monad-version-agent/bootstrap-state.json` by default. Override the path with `AGENT_BOOTSTRAP_STATE_PATH` when needed.
+## Queue Model
 
-Bootstrap state controls:
+Queue file:
 
-- `runtime_dir`
-- local RPC endpoint (`rpc_endpoint`)
-- `monad-rpc` and `monad-keystore` binary paths
-- `node.toml` path for `chain_id` discovery
-- keystore path
-- chain gateway mode: `mock` or `rpc`
-- registry ABI path and method overrides
-- confirmation timeout and signed deadline window
-- derived state/log locations
+- `<runtime_dir>/release-queue.json`
+- `<runtime_dir>/release-queue-problematic.json` (integrity quarantine log)
 
-`rpc_endpoint` accepts either a full URL (`https://testnet-rpc.monad.xyz`) or host:port (`127.0.0.1:8080`). If the scheme is omitted, the agent prepends `http://`.
+Each entry stores:
 
-Unless explicitly overridden, these paths are derived from `runtime_dir`:
+- `payload` (`detected_at`, `release_tag`, `release_hash`)
+- `payload_hash`
+- `signature`
+- `metadata` (policy snapshot, effective ttl, release time, cap)
+- `status`
 
-- `registry_abi_path` -> `<runtime_dir>/version-registry.abi.json`
-- `state_path` -> `<runtime_dir>/agent-state.json`
-- `mock_chain_state_path` -> `<runtime_dir>/mock-chain-state.json`
-- logs -> `<runtime_dir>/logs/<unix_timestamp>.log`
+### Enqueue Rule
 
-On first start, the agent fills missing identity fields and writes them back to bootstrap state:
+On each run:
 
-- `chain_id`
-- `validator_id`
-- `validator_secp_pubkey`
+- read policy
+- enqueue only if `policy.updated_at > queue.tail.updated_at`
+- if not increasing, skip enqueue and continue queue processing
 
-The agent uses only `KEYSTORE_PASSWORD` for keystore recovery. If the variable is not already present in the process environment, it reads it from `/home/monad/.env`.
+### Sequential Processing Rule
 
-If `AGENT_SAVE_LOGS=true`, the telemetry layer also persists each run to `<runtime_dir>/logs/<unix_timestamp>.log`.
+Processing is always head-only:
 
-## Run flow
+1. Verify queue-head integrity (`hash(payload)`, signature validity, signer identity).
+2. If `payload_hash` mismatches and `policy.updated_at == head.payload.detected_at`, rebuild head from `update-policy.json`, replace corrupted head, and restart the loop.
+3. If `payload_hash` mismatches and `policy.updated_at != head.payload.detected_at`, store the corrupted head in `release-queue-problematic.json` (with `secp_pub_key`), dequeue it, and continue the loop.
+4. Compare queue head with on-chain `getLatestVersion`.
+5. If already on-chain, dequeue safely.
+6. If not on-chain and `now < release_at_unix`, exit run immediately (no wait loop).
+7. If releasable:
+   - submit with safe retry path
+   - re-check on-chain `getLatestVersion`
+   - dequeue only on exact confirmation
+8. Continue until queue empty or next head is not yet releasable.
 
-Each process launch is one reconciliation pass, not a blind write.
+## Submit and Retry
 
-1. Load `agent.env` and bootstrap state.
-2. Discover missing identity fields and persist them back to bootstrap state.
-3. Recover the validator secp key from the keystore.
-4. Validate the staking mapping for the current tuple.
-5. Read the current `monad-rpc` version.
-6. Query the registry for tuple existence, latest version, and next nonce.
-7. Pick one branch:
-   - no tuple on-chain: submit `attestFirst`
-   - tuple exists and version matches: update local state only
-   - tuple exists and version differs: submit `attestUpdate`
-8. Exit after logging the final outcome for the run.
+For releasable entries:
 
-## Retry and replay rules
+- action is `attestFirst` or `attestUpdate` from tuple state
+- digest binds: validator tuple, contract address, chain id, nonce, deadline, tag hash, commit hash, timestamp
+- on first failure, refresh nonce/state and retry once
+- if target appears on-chain during retry path, reconcile without duplicate submit
 
-The send path is designed to survive restarts and partial failures.
+## Safety Properties
 
-- `attested_at_unix` is set when a version is first observed and stays stable while that version is still pending.
-- `deadline_unix` is recomputed for every send attempt.
-- The signature digest is bound to the validator, contract address, chain ID, nonce, deadline, tag hash, and commit hash.
-- If the first submit fails, the agent re-reads on-chain state before retrying.
-- If the registry already contains the target version, the retry path stops and local state is reconciled instead of resubmitting.
-- If the preserved `attested_at_unix` is no longer strictly greater than the latest on-chain timestamp, the agent logs a warning and exits without forcing a stale resend.
-
-## Logging model
-
-The binary logs every major decision point in the reconciliation:
-
-- config and path resolution
-- identity validation
-- local version read
-- initial on-chain tuple state
-- payload reuse vs new payload creation
-- first submit, safe retry, and reconciliation after retry
-- final run outcome (`noop`, `submitted`, `reconciled`, or `warning-exit`)
-
-Logs are emitted to the process output stream and are intended to be captured by the caller that launches the binary. When `AGENT_SAVE_LOGS=true` is set, the same logs are also written to a per-run file under `<runtime_dir>/logs/`.
-
-## State files
-
-The agent writes three JSON files plus optional per-run log files:
-
-- bootstrap state: `/home/monad/.monad-version-agent/bootstrap-state.json`
-- technical state: `<runtime_dir>/agent-state.json`
-- mock chain state: `<runtime_dir>/mock-chain-state.json` in `mock` mode
-- optional persistent logs: `<runtime_dir>/logs/<unix_timestamp>.log`
-
-Writes are atomic (`temp file + rename`).
-
-Technical state keeps sync metadata such as:
-
-- last observed version
-- last confirmed on-chain version
-- last tx hashes
-- last successful sync time
-- pending version tuple (`tag`, `commit`, `attested_at_unix`)
-
-Private keys are never written to these files.
+- Local freeze prevents silent payload mutation before release.
+- Integrity verification prevents tampered queue records from being submitted.
+- Non-recoverable payload-hash mismatches are quarantined and removed from active FIFO flow.
+- FIFO head-only processing prevents out-of-order publication.
+- Safe dequeue only after on-chain confirmation protects against partial success and RPC ambiguity.
+- One-shot execution with no internal waits ensures predictable process lifecycle.
